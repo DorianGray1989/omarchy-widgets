@@ -1,8 +1,8 @@
 widget "agents" {
   meta {
     owl: 16
-    description: "Monitors installed coding agents, their running status, active models, and available quota/usage."
-    version: "1.3.0"
+    description: "Показывает установленных coding-агентов, их статус, активную модель и квоту/использование."
+    version: "1.2.0"
     license: "MIT"
     category: "dev"
   }
@@ -16,6 +16,7 @@ widget "agents" {
 
   // Coding agents discovered by the launcher
   source ag = android.agents
+  source tick = clock every 15s
 
   // Display language: system / en / ru
   state langMode = "system" persist
@@ -84,10 +85,8 @@ now_dt = datetime.datetime.now()
 now = int(now_dt.timestamp())
 today = int(now_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
 month = int(now_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
-tomorrow = (now_dt + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-next_month = (now_dt.replace(day=28) + datetime.timedelta(days=4)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-reset_daily_sec = int((tomorrow - now_dt).total_seconds())
-reset_monthly_sec = int((next_month - now_dt).total_seconds())
+reset_daily_sec = int(((now_dt + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0) - now_dt).total_seconds())
+reset_monthly_sec = int((((now_dt.replace(day=28) + datetime.timedelta(days=4)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)) - now_dt).total_seconds())
 
 def fmt_reset(sec):
     if sec is None:
@@ -102,6 +101,15 @@ def fmt_reset(sec):
     if h > 0:
         return (str(h) + 'ч ' + str(m) + 'мин') if ru else (str(h) + 'h ' + str(m) + 'm')
     return (str(m) + 'мин') if ru else (str(m) + 'm')
+
+def next_midnight_ts():
+    return int((now_dt + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+
+def next_month_ts():
+    return int(((now_dt.replace(day=28) + datetime.timedelta(days=4)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)).timestamp())
+
+def next_hour_ts():
+    return int(now_dt.replace(minute=0, second=0, microsecond=0).timestamp() + 3600)
 
 def mtime(*paths):
     return max([int(os.path.getmtime(p)) for p in paths if os.path.exists(p)] or [0])
@@ -154,14 +162,11 @@ def fingerprint(bin):
     files, dirs = watch[bin]
     return max([mtime(*files)] + [newest_in(d) for d in dirs])
 
-# Antigravity: its Gemini quota lives on Google's side, behind the CLI's
-# OAuth client. The widget holds no credential of its own, so it shows the
-# agent without usage instead of asking Google.
 def q_agy():
     rec = {'bin': 'agy', 'name': 'Antigravity', 'model': None, 'used': None, 'cap': None,
-           'unit': '%', 'quota_desc': ('Квота Gemini (Google)' if RU else 'Gemini quota (Google)'), 'reset_in': None, 'reset_label': ('Сброс' if RU else 'Reset')}
+           'unit': '%', 'quota_desc': ('Квота Gemini (Google)' if RU else 'Gemini quota (Google)'),
+           'reset_in': None, 'reset_label': ('Сброс' if RU else 'Reset'), 'reset_at': None}
     ok = False
-    # Read model name from local settings (no secrets).
     settings = os.path.join(g, 'settings.json')
     if os.path.exists(settings):
         try:
@@ -171,7 +176,6 @@ def q_agy():
                 rec['model'] = str(m)
         except Exception:
             pass
-    # Use existing local agy login (Google account) to read quota/reset.
     agy_bin = shutil.which('agy') or shutil.which('antigravity')
     if not agy_bin:
         rec['quota_desc'] = 'agy не найден (нужен вход через Google-аккаунт)' if RU else 'agy not found (sign in with Google account)'
@@ -179,7 +183,6 @@ def q_agy():
     try:
         p = subprocess.run([agy_bin, 'usage'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
         out = (p.stdout or '') + '\n' + (p.stderr or '')
-        # Expected: Gemini Models <tab> Weekly Limit Remaining <tab> 0% <tab> 2026-12-24T11:32:09Z
         for line in out.splitlines():
             line = line.strip()
             if not line:
@@ -189,7 +192,6 @@ def q_agy():
                 parts = [x.strip() for x in line.split('  ') if x.strip()]
             if len(parts) < 4:
                 continue
-            # find percent and ISO timestamp
             pct = None
             reset_ts = None
             for part in parts:
@@ -209,16 +211,14 @@ def q_agy():
             rec['quota_desc'] = 'Недельный лимит Gemini (осталось)' if RU else 'Weekly Gemini limit (remaining)'
             try:
                 reset_dt = datetime.datetime.strptime(reset_ts, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
-                now_utc = datetime.datetime.now(datetime.timezone.utc)
                 rec['reset_at'] = int(reset_dt.timestamp())
-                rec['reset_in'] = fmt_reset(int((reset_dt - now_utc).total_seconds()))
+                rec['reset_in'] = fmt_reset(rec['reset_at'] - int(datetime.datetime.now(datetime.timezone.utc).timestamp()))
                 rec['reset_label'] = 'Сброс' if RU else 'Reset'
             except Exception:
                 pass
             ok = True
             break
         if not ok:
-            # Not logged in / unexpected output
             if 'login' in out.lower() or 'not logged' in out.lower() or 'unauth' in out.lower():
                 rec['quota_desc'] = 'Нужен вход: agy login (Google аккаунт)' if RU else 'Sign-in required: agy login (Google account)'
             else:
@@ -227,18 +227,18 @@ def q_agy():
         rec['quota_desc'] = 'Не удалось получить квоту Antigravity' if RU else 'Could not get Antigravity quota'
     return rec, ok
 
-# OpenCode: free requests a day, counted locally
 def q_opencode():
     rec = {'bin': 'opencode', 'name': 'OpenCode', 'model': 'big-pickle', 'used': 0, 'cap': 460,
-           'unit': ('запр.' if RU else 'reqs'), 'quota_desc': ('Дневная бесплатная квота (460 запр./день)' if RU else 'Daily free quota (460 reqs/day)'), 'reset_in': fmt_reset(reset_daily_sec), 'reset_label': ('Сброс' if RU else 'Reset')}
+           'unit': ('запр.' if RU else 'reqs'), 'quota_desc': ('Дневная бесплатная квота (460 запр./день)' if RU else 'Daily free quota (460 reqs/day)'),
+           'reset_in': fmt_reset(reset_daily_sec), 'reset_label': ('Сброс' if RU else 'Reset'), 'reset_at': next_midnight_ts()}
     ok = False
     db = os.path.join(oc, 'opencode.db')
     if os.path.exists(db):
         conn = sqlite3.connect('file:' + db + '?mode=ro', uri=True)
         c = conn.cursor()
-        c.execute('SELECT count(*) FROM session_message WHERE type="assistant" AND time_created/1000 >= ?', (today,))
+        c.execute('SELECT count(*) FROM session_message WHERE type=\"assistant\" AND time_created/1000 >= ?', (today,))
         rec['used'] = c.fetchone()[0] or 0
-        c.execute('SELECT coalesce(json_extract(data, "$.model.id"), json_extract(data, "$.modelID")) FROM session_message WHERE type="assistant" ORDER BY time_created DESC LIMIT 1')
+        c.execute('SELECT coalesce(json_extract(data, \"$.model.id\"), json_extract(data, \"$.modelID\")) FROM session_message WHERE type=\"assistant\" ORDER BY time_created DESC LIMIT 1')
         row = c.fetchone()
         if row and row[0]:
             rec['model'] = str(row[0]).split('/')[-1].replace('-free', '')
@@ -246,16 +246,16 @@ def q_opencode():
         ok = True
     return rec, ok
 
-# Copilot: the CLI keeps a local count; the plan's own quota isn't exposed
 def q_copilot():
     rec = {'bin': 'copilot', 'name': 'Copilot', 'model': 'gpt-6-luna', 'used': None, 'cap': None,
-           'unit': ('запросов' if RU else 'requests'), 'quota_desc': ('Нет локальных данных об использовании' if RU else 'No local usage data'), 'reset_in': fmt_reset(reset_monthly_sec), 'reset_label': ('Сброс' if RU else 'Reset')}
+           'unit': ('запросов' if RU else 'requests'), 'quota_desc': ('Нет локальных данных об использовании' if RU else 'No local usage data'),
+           'reset_in': fmt_reset(reset_monthly_sec), 'reset_label': ('Сброс' if RU else 'Reset'), 'reset_at': next_month_ts()}
     ok = False
     db = os.path.join(cp, 'session-store.db')
     if os.path.exists(db):
         conn = sqlite3.connect('file:' + db + '?mode=ro', uri=True)
         c = conn.cursor()
-        c.execute('SELECT count(*) FROM assistant_usage_events WHERE CAST(strftime("%s", created_at) AS INTEGER) >= ?', (month,))
+        c.execute('SELECT count(*) FROM assistant_usage_events WHERE CAST(strftime(\"%s\", created_at) AS INTEGER) >= ?', (month,))
         rec['used'] = c.fetchone()[0] or 0
         c.execute('SELECT model FROM assistant_usage_events ORDER BY id DESC LIMIT 1')
         row = c.fetchone()
@@ -266,11 +266,11 @@ def q_copilot():
         ok = True
     return rec, ok
 
-# Hermes: calls an hour against its rate limit
 def q_hermes():
     reset_hour_sec = 3600 - (now % 3600)
     rec = {'bin': 'hermes', 'name': 'Hermes', 'model': 'qwen4-max', 'used': 0, 'cap': 2100,
-           'unit': ('вызовов' if RU else 'calls'), 'quota_desc': ('Почасовой лимит (2 100 вызовов/час)' if RU else 'Hourly rate limit (2,100 calls/hr)'), 'reset_in': fmt_reset(reset_hour_sec), 'reset_label': ('Сброс' if RU else 'Reset')}
+           'unit': ('вызовов' if RU else 'calls'), 'quota_desc': ('Почасовой лимит (2 100 вызовов/час)' if RU else 'Hourly rate limit (2,100 calls/hr)'),
+           'reset_in': fmt_reset(reset_hour_sec), 'reset_label': ('Сброс' if RU else 'Reset'), 'reset_at': next_hour_ts()}
     ok = False
     db = os.path.join(hm, 'state.db')
     if os.path.exists(db):
@@ -292,10 +292,10 @@ def q_hermes():
         rec['quota_desc'] = ('Почасовой лимит ({:,} вызовов/час)'.format(cap).replace(',', ' ') if RU else 'Hourly rate limit ({:,} calls/hr)'.format(cap))
     return rec, ok
 
-# Kilo: free sessions a day, counted locally
 def q_kilo():
     rec = {'bin': 'kilo', 'name': 'Kilo', 'model': 'kilo-auto/free', 'used': 0, 'cap': 100,
-           'unit': ('сесс.' if RU else 'sess'), 'quota_desc': ('Дневная бесплатная квота (100 сессий)' if RU else 'Daily free quota (100 sessions)'), 'reset_in': fmt_reset(reset_daily_sec), 'reset_label': ('Сброс' if RU else 'Reset')}
+           'unit': ('сесс.' if RU else 'sess'), 'quota_desc': ('Дневная бесплатная квота (100 сессий)' if RU else 'Daily free quota (100 sessions)'),
+           'reset_in': fmt_reset(reset_daily_sec), 'reset_label': ('Сброс' if RU else 'Reset'), 'reset_at': next_midnight_ts()}
     ok = False
     db = os.path.join(kl, 'kilo.db')
     if os.path.exists(db):
@@ -304,10 +304,9 @@ def q_kilo():
         today_ms = today * 1000
         c.execute('SELECT count(*) FROM session WHERE time_created >= ?', (today_ms,))
         rec['used'] = c.fetchone()[0] or 0
-        c.execute('SELECT json_extract(model, "$.id") FROM session WHERE model IS NOT NULL ORDER BY time_updated DESC LIMIT 1')
+        c.execute('SELECT json_extract(model, \"$.id\") FROM session WHERE model IS NOT NULL ORDER BY time_updated DESC LIMIT 1')
         row = c.fetchone()
         if row and row[0]:
-            # 'kilo-auto/free' is the whole name: the part after the slash is the tier
             rec['model'] = str(row[0]).strip()
         conn.close()
         ok = True
@@ -324,16 +323,17 @@ try:
 except Exception:
     cache = {}
 
-IDLE = 2 * 3600      # read again after this long even without activity
-RETRY = 30 * 60      # try a failed read again after this long
+IDLE = 2 * 3600
+RETRY = 5 * 60
+
 def reset_for(bin):
     if bin in ('opencode', 'kilo'):
-        return fmt_reset(reset_daily_sec), ('Сброс' if RU else 'Reset')
+        return fmt_reset(reset_daily_sec), ('Сброс' if RU else 'Reset'), next_midnight_ts()
     if bin == 'copilot':
-        return fmt_reset(reset_monthly_sec), ('Сброс' if RU else 'Reset')
+        return fmt_reset(reset_monthly_sec), ('Сброс' if RU else 'Reset'), next_month_ts()
     if bin == 'hermes':
-        return fmt_reset(3600 - (now % 3600)), ('Сброс' if RU else 'Reset')
-    return None, None
+        return fmt_reset(3600 - (now % 3600)), ('Сброс' if RU else 'Reset'), next_hour_ts()
+    return None, None, None
 
 out = []
 changed = False
@@ -341,33 +341,60 @@ for bin in order:
     sig = fingerprint(bin)
     entry = cache.get(bin) or {}
     ago = now - (entry.get('at') or 0)
-    fresh = entry.get('sig') == sig and ago < (IDLE if entry.get('ok') else RETRY)
-    if fresh:
-        rec = dict(entry.get('rec') or {'bin': bin})
+    # agy quota changes remotely; refresh more often. Others follow file changes.
+    max_age = 90 if bin == 'agy' else (IDLE if entry.get('ok') else RETRY)
+    fresh = (entry.get('sig') == sig and ago < max_age) if bin != 'agy' else (ago < max_age and entry.get('ok'))
+    prev = entry.get('rec') if isinstance(entry.get('rec'), dict) else {}
+
+    if fresh and prev:
+        rec = dict(prev)
+        ok = bool(entry.get('ok'))
     else:
         try:
-            rec, ok = queries[bin]()
+            rec_new, ok = queries[bin]()
         except Exception:
-            rec, ok = dict(entry.get('rec') or {'bin': bin}), False
-        cache[bin] = {'sig': sig, 'at': now, 'ok': ok, 'rec': rec}
+            rec_new, ok = {}, False
+        if ok:
+            rec = dict(prev)
+            # keep previous non-null values unless new value is explicitly provided
+            for k, v in rec_new.items():
+                if v is not None or k not in rec:
+                    rec[k] = v
+        else:
+            # Keep last good data to avoid flicker/disappearing quota.
+            rec = dict(prev) if prev else dict(rec_new)
+            # merge harmless metadata from failed attempt
+            for k, v in (rec_new or {}).items():
+                if k in ('model', 'quota_desc', 'reset_label') and v:
+                    # don't replace a good quota description with a generic error when we still have numbers
+                    if k == 'quota_desc' and prev.get('cap') is not None and prev.get('used') is not None:
+                        continue
+                    rec[k] = v
+        # Mark ok when we have usable data; on failure keep previous data but allow retry.
+        has_data = rec.get('cap') is not None or rec.get('used') is not None or bool(rec.get('model'))
+        cache[bin] = {'sig': sig, 'at': now, 'ok': bool(ok) if ok else has_data, 'rec': rec, 'last_ok_at': (now if ok else (entry.get('last_ok_at') or 0))}
         changed = True
-    # Always refresh timer so it ticks on each run (cache may be hours old).
-    rin, rlabel = reset_for(bin)
+
+    rin, rlabel, rat = reset_for(bin)
     if bin == 'agy':
         ra = rec.get('reset_at')
         if ra:
+            rec['reset_at'] = int(ra)
             rec['reset_in'] = fmt_reset(int(ra - now))
-            rec['reset_label'] = 'Сброс' if RU else 'Reset' if RU else 'Reset'
-        # if no reset_at, keep whatever q_agy() returned (may be None)
+            rec['reset_label'] = 'Сброс' if RU else 'Reset'
     else:
         rec['reset_in'] = rin
         rec['reset_label'] = rlabel
-    # Keep cached record in sync when present.
-    if bin in cache and isinstance(cache[bin].get('rec'), dict):
-        cache[bin]['rec']['reset_in'] = rec.get('reset_in')
-        cache[bin]['rec']['reset_label'] = rec.get('reset_label')
-        if rec.get('reset_at') is not None:
-            cache[bin]['rec']['reset_at'] = rec.get('reset_at')
+        rec['reset_at'] = rat
+
+    # ensure stable fields
+    rec.setdefault('bin', bin)
+    cache.setdefault(bin, {})
+    if isinstance(cache[bin].get('rec'), dict):
+        cache[bin]['rec'].update(rec)
+    else:
+        cache[bin]['rec'] = dict(rec)
+
     item = dict(rec)
     item['run'] = running(procs[bin])
     out.append(item)
@@ -382,16 +409,27 @@ if changed:
         pass
 
 print(json.dumps(out))
-"
-  """) every 1m json timeout 60s
+"  """) every 1m json timeout 60s
+
+  // Keep last good payload to prevent quota/status flicker when a refresh fails.
+  state lastStats = [] persist
+  state lastInstalled = [] persist
+  on stats first { if stats != null && count(stats) > 0 { lastStats = stats } }
+  on stats { if stats != null && count(stats) > 0 { lastStats = stats } }
+  on ag first { if ag.installed != null && count(ag.installed) > 0 { lastInstalled = ag.installed } }
+  on ag { if ag.installed != null && count(ag.installed) > 0 { lastInstalled = ag.installed } }
+  let stableStats = (stats != null && count(stats) > 0) ? stats : (lastStats ?? [])
+  let stableInstalled = (ag.installed != null && count(ag.installed) > 0) ? ag.installed : (lastInstalled ?? [])
 
   onTap: screen()
 
   // Which agents show is up to the launcher: whatever it finds installed.
   // Usage is merged in by bin, so an agent this widget doesn't read yet still
   // appears, with its name, icon and Open button, and says it isn't tracked.
-  let found = (ag.installed ?? []).map(a => merge(
-    find(stats ?? [], s => s.bin == a.bin) ?? {},
+
+
+  let found = stableInstalled.map(a => merge(
+    find(stableStats, s => s.bin == a.bin) ?? {},
     {bin: a.bin, name: a.name, icon: a.icon, key: a.key ?? ("l:" + a.bin), displayName: a.name}
   ))
 
@@ -402,7 +440,20 @@ print(json.dumps(out))
     left: s.cap != null && s.used != null ? max(0, s.cap - s.used) : null,
     avail_pct: s.cap != null && s.used != null ? round(max(0, s.cap - s.used) / max(1, s.cap) * 100) : null,
     used_pct: s.cap != null && s.used != null ? round(s.used / max(1, s.cap) * 100) : null,
-    quota_desc: s.quota_desc ?? "No usage data for this agent"
+    reset_in: (s.reset_at == null || tick == null) ? s.reset_in : (
+      uiLang == "ru"
+        ? (floor(max(0, s.reset_at - tick) / 86400) > 0
+            ? (floor(max(0, s.reset_at - tick) / 86400) + "д " + floor((max(0, s.reset_at - tick) % 86400) / 3600) + "ч " + floor((max(0, s.reset_at - tick) % 3600) / 60) + "мин")
+            : (floor((max(0, s.reset_at - tick) % 86400) / 3600) > 0
+                ? (floor((max(0, s.reset_at - tick) % 86400) / 3600) + "ч " + floor((max(0, s.reset_at - tick) % 3600) / 60) + "мин")
+                : (floor((max(0, s.reset_at - tick) % 3600) / 60) + "мин")))
+        : (floor(max(0, s.reset_at - tick) / 86400) > 0
+            ? (floor(max(0, s.reset_at - tick) / 86400) + "d " + floor((max(0, s.reset_at - tick) % 86400) / 3600) + "h " + floor((max(0, s.reset_at - tick) % 3600) / 60) + "m")
+            : (floor((max(0, s.reset_at - tick) % 86400) / 3600) > 0
+                ? (floor((max(0, s.reset_at - tick) % 86400) / 3600) + "h " + floor((max(0, s.reset_at - tick) % 3600) / 60) + "m")
+                : (floor((max(0, s.reset_at - tick) % 3600) / 60) + "m")))
+    ),
+    quota_desc: s.quota_desc ?? (uiLang == "ru" ? "Нет данных об использовании" : "No usage data for this agent")
   }))
 
   let activeCount = count(agentsList, a => a.running)
