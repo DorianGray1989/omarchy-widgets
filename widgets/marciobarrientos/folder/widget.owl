@@ -1,11 +1,13 @@
 widget "folder" {
-  meta { owl: 9; description: "Folder of Android apps: custom title, reorder, 3-5 columns, border and corners. Optional duplicate/sync buttons write copies of this widget file into the widgets folder."; version: "1.1.1"; license: "MIT"; category: "productivity" }
+  meta { owl: 10; description: "Folder of Android apps: custom title, reorder, 3-5 columns, border and corners. Optional duplicate/sync buttons write copies of this widget file into the widgets folder. Shows notification count badges on app icons."; version: "1.2.0"; license: "MIT"; category: "productivity" }
   size: 6x3
   minSize: 3x2
+  requires { pacman: ["bash", "coreutils", "grep", "sed"] }
 
   let folderMain = true
   let copyN = 0
   source apps = android.apps every 1m
+  source notifs = android.notifications
   state title = "apps" persist
   state picks = [] persist
   state names = true persist
@@ -30,6 +32,7 @@ widget "folder" {
   let cw = floor(((tileWidth ?? 320) - 24 - 8 * (nc - 1)) / nc)
   let lines = range(ceil(len(items) / nc)).map(r => items.drop(r * nc).take(nc))
   let avail = all.filter(a => !any(picks, k => k == a.key) && (q == "" || contains(lower(a.name), lower(q))))
+  let nitems = (notifs.available ?? false) ? (notifs.items ?? []) : []
 
   Column {
     gap: 6
@@ -65,6 +68,7 @@ widget "folder" {
               justify: center
               fill: width
               for a in r key a.key {
+                let badge = len(nitems.filter(n => n.package == a.package && (n.profile ?? "") == (a.profile ?? "")))
                 Column {
                   gap: 2
                   align: center
@@ -74,7 +78,36 @@ widget "folder" {
                   borderColor: border
                   radius: rad
                   onTap: androidApp(a.key)
-                  Image { src: a.icon; size: 44 }
+                  Box {
+                    width: 44
+                    height: 44
+                    Image { src: a.icon; size: 44 }
+                    if badge > 0 {
+                      Box {
+                        align: ["end", "end"]
+                        offset: [3, 3]
+                        width: 14
+                        height: 14
+                        radius: 7
+                        background: red
+                        border: 1
+                        borderColor: background
+                        Box {
+                          align: center
+                          fill: true
+                          Text {
+                            text: badge > 99 ? "9+" : "${badge}"
+                            fontSize: 10
+                            color: "white"
+                            align: center
+                            bold: true
+                            fontWeight: 900
+                            maxLines: 1
+                          }
+                        }
+                      }
+                    }
+                  }
                   if names { Text { text: a.name; style: small; align: center; maxLines: 1 } }
                 }
               }
