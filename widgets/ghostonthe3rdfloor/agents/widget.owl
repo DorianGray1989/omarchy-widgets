@@ -1,8 +1,8 @@
 widget "agents" {
   meta {
-    owl: 12
+    owl: 16
     description: "Monitors installed coding agents, their running status, active models, and available quota/usage."
-    version: "1.2.0"
+    version: "1.3.0"
     license: "MIT"
     category: "dev"
   }
@@ -17,18 +17,91 @@ widget "agents" {
   // Coding agents discovered by the launcher
   source ag = android.agents
 
+  // Display language: system / en / ru
+  state langMode = "system" persist
+  let L = lower(lang() ?? "en")
+  let uiLang = langMode == "system" ? (startsWith(L, "ru") ? "ru" : "en") : langMode
+  let S = uiLang == "ru" ? {
+    title: "CODING-АГЕНТЫ",
+    active: "активн.",
+    tracked: "учёт",
+    na: "н/д",
+    not_tracked: "не отслеж.",
+    month: "мес",
+    screen_title: "coding-агенты",
+    header: "Квота и статус агентов",
+    active_dot: "активн.",
+    default_agent: "Агент по умолчанию",
+    manage_hint: "Управление квотами и запуск агентов",
+    running: "ЗАПУЩЕН",
+    model: "Модель:",
+    open: "Открыть",
+    quota_available: "Доступная квота",
+    available_pct: "доступно",
+    tracked_local: "Учёт локальный",
+    req_month: "запросов в этом месяце",
+    manage_btn: "Управление агентами в лаунчере",
+    lang_setting: "Язык виджета",
+    lang_system: "Как в системе",
+    reset: "Сброс"
+  } : {
+    title: "CODING AGENTS",
+    active: "active",
+    tracked: "tracked",
+    na: "n/a",
+    not_tracked: "not tracked",
+    month: "mo",
+    screen_title: "coding agents",
+    header: "Agent Quota & Status",
+    active_dot: "active",
+    default_agent: "Default prompt agent",
+    manage_hint: "Manage agent quotas and run commands",
+    running: "RUNNING",
+    model: "Model:",
+    open: "Open",
+    quota_available: "Available Quota",
+    available_pct: "available",
+    tracked_local: "Tracked locally",
+    req_month: "requests this month",
+    manage_btn: "Manage Coding Agents in Launcher",
+    lang_setting: "Widget language",
+    lang_system: "System",
+    reset: "Reset"
+  }
+
   // Running once a minute, this only looks at timestamps: an agent's usage is
   // read again when that agent has written something since the last read, and
   // otherwise every 2 hours. What it read is kept in ~/.cache/omalauncher, so
   // the tile still shows every agent in between without asking again.
   source stats = cmd("""
 python3 -c "
-import os, json, sqlite3, datetime, subprocess
+import os, json, sqlite3, datetime, subprocess, shutil
+UI_LANG = '${uiLang}'
+RU = UI_LANG == 'ru'
 
 home = os.path.expanduser('~')
-now = int(datetime.datetime.now().timestamp())
-today = int(datetime.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-month = int(datetime.datetime.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
+now_dt = datetime.datetime.now()
+now = int(now_dt.timestamp())
+today = int(now_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+month = int(now_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
+tomorrow = (now_dt + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+next_month = (now_dt.replace(day=28) + datetime.timedelta(days=4)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+reset_daily_sec = int((tomorrow - now_dt).total_seconds())
+reset_monthly_sec = int((next_month - now_dt).total_seconds())
+
+def fmt_reset(sec):
+    if sec is None:
+        return None
+    sec = max(0, int(sec))
+    d = sec // 86400
+    h = (sec % 86400) // 3600
+    m = (sec % 3600) // 60
+    ru = UI_LANG == 'ru'
+    if d > 0:
+        return (str(d) + 'д ' + str(h) + 'ч ' + str(m) + 'мин') if ru else (str(d) + 'd ' + str(h) + 'h ' + str(m) + 'm')
+    if h > 0:
+        return (str(h) + 'ч ' + str(m) + 'мин') if ru else (str(h) + 'h ' + str(m) + 'm')
+    return (str(m) + 'мин') if ru else (str(m) + 'm')
 
 def mtime(*paths):
     return max([int(os.path.getmtime(p)) for p in paths if os.path.exists(p)] or [0])
@@ -86,21 +159,86 @@ def fingerprint(bin):
 # agent without usage instead of asking Google.
 def q_agy():
     rec = {'bin': 'agy', 'name': 'Antigravity', 'model': None, 'used': None, 'cap': None,
-           'unit': 'steps', 'quota_desc': 'Quota is counted by Google, not here'}
-    return rec, False
+           'unit': '%', 'quota_desc': ('Квота Gemini (Google)' if RU else 'Gemini quota (Google)'), 'reset_in': None, 'reset_label': ('Сброс' if RU else 'Reset')}
+    ok = False
+    # Read model name from local settings (no secrets).
+    settings = os.path.join(g, 'settings.json')
+    if os.path.exists(settings):
+        try:
+            with open(settings) as f:
+                m = json.load(f).get('model')
+            if m:
+                rec['model'] = str(m)
+        except Exception:
+            pass
+    # Use existing local agy login (Google account) to read quota/reset.
+    agy_bin = shutil.which('agy') or shutil.which('antigravity')
+    if not agy_bin:
+        rec['quota_desc'] = 'agy не найден (нужен вход через Google-аккаунт)' if RU else 'agy not found (sign in with Google account)'
+        return rec, False
+    try:
+        p = subprocess.run([agy_bin, 'usage'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
+        out = (p.stdout or '') + '\n' + (p.stderr or '')
+        # Expected: Gemini Models <tab> Weekly Limit Remaining <tab> 0% <tab> 2026-12-24T11:32:09Z
+        for line in out.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parts = [x.strip() for x in line.split(chr(9)) if x.strip()]
+            if len(parts) < 4:
+                parts = [x.strip() for x in line.split('  ') if x.strip()]
+            if len(parts) < 4:
+                continue
+            # find percent and ISO timestamp
+            pct = None
+            reset_ts = None
+            for part in parts:
+                if part.endswith('%'):
+                    try:
+                        pct = int(float(part[:-1]))
+                    except Exception:
+                        pass
+                if 'T' in part and part.endswith('Z'):
+                    reset_ts = part
+            if pct is None or reset_ts is None:
+                continue
+            remaining = max(0, min(100, pct))
+            rec['cap'] = 100
+            rec['used'] = 100 - remaining
+            rec['unit'] = '%'
+            rec['quota_desc'] = 'Недельный лимит Gemini (осталось)' if RU else 'Weekly Gemini limit (remaining)'
+            try:
+                reset_dt = datetime.datetime.strptime(reset_ts, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
+                now_utc = datetime.datetime.now(datetime.timezone.utc)
+                rec['reset_at'] = int(reset_dt.timestamp())
+                rec['reset_in'] = fmt_reset(int((reset_dt - now_utc).total_seconds()))
+                rec['reset_label'] = 'Сброс' if RU else 'Reset'
+            except Exception:
+                pass
+            ok = True
+            break
+        if not ok:
+            # Not logged in / unexpected output
+            if 'login' in out.lower() or 'not logged' in out.lower() or 'unauth' in out.lower():
+                rec['quota_desc'] = 'Нужен вход: agy login (Google аккаунт)' if RU else 'Sign-in required: agy login (Google account)'
+            else:
+                rec['quota_desc'] = 'Не удалось получить квоту Antigravity' if RU else 'Could not get Antigravity quota'
+    except Exception:
+        rec['quota_desc'] = 'Не удалось получить квоту Antigravity' if RU else 'Could not get Antigravity quota'
+    return rec, ok
 
 # OpenCode: free requests a day, counted locally
 def q_opencode():
     rec = {'bin': 'opencode', 'name': 'OpenCode', 'model': 'big-pickle', 'used': 0, 'cap': 460,
-           'unit': 'reqs', 'quota_desc': 'Daily free quota (460 reqs/day)'}
+           'unit': ('запр.' if RU else 'reqs'), 'quota_desc': ('Дневная бесплатная квота (460 запр./день)' if RU else 'Daily free quota (460 reqs/day)'), 'reset_in': fmt_reset(reset_daily_sec), 'reset_label': ('Сброс' if RU else 'Reset')}
     ok = False
     db = os.path.join(oc, 'opencode.db')
     if os.path.exists(db):
         conn = sqlite3.connect('file:' + db + '?mode=ro', uri=True)
         c = conn.cursor()
-        c.execute('SELECT count(*) FROM session_message WHERE type=\"assistant\" AND time_created/1000 >= ?', (today,))
+        c.execute('SELECT count(*) FROM session_message WHERE type="assistant" AND time_created/1000 >= ?', (today,))
         rec['used'] = c.fetchone()[0] or 0
-        c.execute('SELECT coalesce(json_extract(data, \"$.model.id\"), json_extract(data, \"$.modelID\")) FROM session_message WHERE type=\"assistant\" ORDER BY time_created DESC LIMIT 1')
+        c.execute('SELECT coalesce(json_extract(data, "$.model.id"), json_extract(data, "$.modelID")) FROM session_message WHERE type="assistant" ORDER BY time_created DESC LIMIT 1')
         row = c.fetchone()
         if row and row[0]:
             rec['model'] = str(row[0]).split('/')[-1].replace('-free', '')
@@ -111,27 +249,28 @@ def q_opencode():
 # Copilot: the CLI keeps a local count; the plan's own quota isn't exposed
 def q_copilot():
     rec = {'bin': 'copilot', 'name': 'Copilot', 'model': 'gpt-6-luna', 'used': None, 'cap': None,
-           'unit': 'requests', 'quota_desc': 'No local usage data'}
+           'unit': ('запросов' if RU else 'requests'), 'quota_desc': ('Нет локальных данных об использовании' if RU else 'No local usage data'), 'reset_in': fmt_reset(reset_monthly_sec), 'reset_label': ('Сброс' if RU else 'Reset')}
     ok = False
     db = os.path.join(cp, 'session-store.db')
     if os.path.exists(db):
         conn = sqlite3.connect('file:' + db + '?mode=ro', uri=True)
         c = conn.cursor()
-        c.execute('SELECT count(*) FROM assistant_usage_events WHERE CAST(strftime(\"%s\", created_at) AS INTEGER) >= ?', (month,))
+        c.execute('SELECT count(*) FROM assistant_usage_events WHERE CAST(strftime("%s", created_at) AS INTEGER) >= ?', (month,))
         rec['used'] = c.fetchone()[0] or 0
         c.execute('SELECT model FROM assistant_usage_events ORDER BY id DESC LIMIT 1')
         row = c.fetchone()
         if row and row[0]:
             rec['model'] = str(row[0]).split('/')[-1]
         conn.close()
-        rec['quota_desc'] = 'Plan quota unavailable; counted locally'
+        rec['quota_desc'] = 'Квота тарифа недоступна; учёт локальный' if RU else 'Plan quota unavailable; counted locally'
         ok = True
     return rec, ok
 
 # Hermes: calls an hour against its rate limit
 def q_hermes():
+    reset_hour_sec = 3600 - (now % 3600)
     rec = {'bin': 'hermes', 'name': 'Hermes', 'model': 'qwen4-max', 'used': 0, 'cap': 2100,
-           'unit': 'calls', 'quota_desc': 'Hourly rate limit (2,100 calls/hr)'}
+           'unit': ('вызовов' if RU else 'calls'), 'quota_desc': ('Почасовой лимит (2 100 вызовов/час)' if RU else 'Hourly rate limit (2,100 calls/hr)'), 'reset_in': fmt_reset(reset_hour_sec), 'reset_label': ('Сброс' if RU else 'Reset')}
     ok = False
     db = os.path.join(hm, 'state.db')
     if os.path.exists(db):
@@ -150,13 +289,13 @@ def q_hermes():
         with open(auth) as f:
             cap = json.load(f).get('providers', {}).get('nous', {}).get('rate_limit_rph') or 2100
         rec['cap'] = cap
-        rec['quota_desc'] = 'Hourly rate limit ({:,} calls/hr)'.format(cap)
+        rec['quota_desc'] = ('Почасовой лимит ({:,} вызовов/час)'.format(cap).replace(',', ' ') if RU else 'Hourly rate limit ({:,} calls/hr)'.format(cap))
     return rec, ok
 
 # Kilo: free sessions a day, counted locally
 def q_kilo():
     rec = {'bin': 'kilo', 'name': 'Kilo', 'model': 'kilo-auto/free', 'used': 0, 'cap': 100,
-           'unit': 'sess', 'quota_desc': 'Daily free quota (100 sessions)'}
+           'unit': ('сесс.' if RU else 'sess'), 'quota_desc': ('Дневная бесплатная квота (100 сессий)' if RU else 'Daily free quota (100 sessions)'), 'reset_in': fmt_reset(reset_daily_sec), 'reset_label': ('Сброс' if RU else 'Reset')}
     ok = False
     db = os.path.join(kl, 'kilo.db')
     if os.path.exists(db):
@@ -165,7 +304,7 @@ def q_kilo():
         today_ms = today * 1000
         c.execute('SELECT count(*) FROM session WHERE time_created >= ?', (today_ms,))
         rec['used'] = c.fetchone()[0] or 0
-        c.execute('SELECT json_extract(model, \"$.id\") FROM session WHERE model IS NOT NULL ORDER BY time_updated DESC LIMIT 1')
+        c.execute('SELECT json_extract(model, "$.id") FROM session WHERE model IS NOT NULL ORDER BY time_updated DESC LIMIT 1')
         row = c.fetchone()
         if row and row[0]:
             # 'kilo-auto/free' is the whole name: the part after the slash is the tier
@@ -187,6 +326,15 @@ except Exception:
 
 IDLE = 2 * 3600      # read again after this long even without activity
 RETRY = 30 * 60      # try a failed read again after this long
+def reset_for(bin):
+    if bin in ('opencode', 'kilo'):
+        return fmt_reset(reset_daily_sec), ('Сброс' if RU else 'Reset')
+    if bin == 'copilot':
+        return fmt_reset(reset_monthly_sec), ('Сброс' if RU else 'Reset')
+    if bin == 'hermes':
+        return fmt_reset(3600 - (now % 3600)), ('Сброс' if RU else 'Reset')
+    return None, None
+
 out = []
 changed = False
 for bin in order:
@@ -195,14 +343,31 @@ for bin in order:
     ago = now - (entry.get('at') or 0)
     fresh = entry.get('sig') == sig and ago < (IDLE if entry.get('ok') else RETRY)
     if fresh:
-        rec = entry.get('rec') or {'bin': bin}
+        rec = dict(entry.get('rec') or {'bin': bin})
     else:
         try:
             rec, ok = queries[bin]()
         except Exception:
-            rec, ok = entry.get('rec') or {'bin': bin}, False
+            rec, ok = dict(entry.get('rec') or {'bin': bin}), False
         cache[bin] = {'sig': sig, 'at': now, 'ok': ok, 'rec': rec}
         changed = True
+    # Always refresh timer so it ticks on each run (cache may be hours old).
+    rin, rlabel = reset_for(bin)
+    if bin == 'agy':
+        ra = rec.get('reset_at')
+        if ra:
+            rec['reset_in'] = fmt_reset(int(ra - now))
+            rec['reset_label'] = 'Сброс' if RU else 'Reset' if RU else 'Reset'
+        # if no reset_at, keep whatever q_agy() returned (may be None)
+    else:
+        rec['reset_in'] = rin
+        rec['reset_label'] = rlabel
+    # Keep cached record in sync when present.
+    if bin in cache and isinstance(cache[bin].get('rec'), dict):
+        cache[bin]['rec']['reset_in'] = rec.get('reset_in')
+        cache[bin]['rec']['reset_label'] = rec.get('reset_label')
+        if rec.get('reset_at') is not None:
+            cache[bin]['rec']['reset_at'] = rec.get('reset_at')
     item = dict(rec)
     item['run'] = running(procs[bin])
     out.append(item)
@@ -255,13 +420,13 @@ print(json.dumps(out))
       fill: width
       gap: 6
       padding: [2, 0]
-      Text { text: "CODING AGENTS"; style: label; color: muted; weight: 1 }
+      Text { text: S.title; style: label; color: muted; weight: 1 }
       if activeCount > 0 {
         Row {
           align: center
           gap: 4
           Text { text: "●"; color: green; fontSize: 9 }
-          Text { text: "${activeCount} active"; fontSize: 11; color: green }
+          Text { text: "${activeCount} ${S.active}"; fontSize: 11; color: green }
         }
       }
       Text { text: "↗"; color: muted; fontSize: 11 }
@@ -296,7 +461,7 @@ print(json.dumps(out))
                 }
                 Text { text: a.displayName; bold: true; fontSize: 12; color: foreground; weight: 1; maxLines: 1 }
                 Text {
-                  text: a.quota_known ? "${a.avail_pct}%" : (a.usage_available ? "tracked" : "n/a")
+                  text: a.quota_known ? "${a.avail_pct}%" : (a.usage_available ? S.tracked : S.na)
                   bold: a.quota_known
                   fontSize: 11
                   color: a.quota_known ? (a.avail_pct > 50 ? accent : (a.avail_pct > 20 ? yellow : red)) : muted
@@ -314,8 +479,11 @@ print(json.dumps(out))
               }
               Row {
                 fill: width
-                Text { text: a.model ?? "not tracked"; style: small; color: muted; weight: 1; maxLines: 1 }
-                Text { text: a.quota_known ? "${a.left}/${a.cap}" : (a.usage_available ? "${a.used}/mo" : ""); style: small; color: muted; maxLines: 1 }
+                Text { text: a.model ?? S.not_tracked; style: small; color: muted; weight: 1; maxLines: 1 }
+                Text { text: a.quota_known ? "${a.left}/${a.cap}" : (a.usage_available ? "${a.used}/${S.month}" : ""); style: small; color: muted; maxLines: 1 }
+              }
+              if a.reset_in != null {
+                Text { text: "${S.reset}: ${a.reset_in}"; fontSize: 10; color: muted; maxLines: 1 }
               }
             }
           }
@@ -348,7 +516,7 @@ print(json.dumps(out))
                 }
                 Text { text: a.displayName; bold: true; fontSize: 12; color: foreground; weight: 1; maxLines: 1 }
                 Text {
-                  text: a.quota_known ? "${a.avail_pct}%" : (a.usage_available ? "tracked" : "n/a")
+                  text: a.quota_known ? "${a.avail_pct}%" : (a.usage_available ? S.tracked : S.na)
                   bold: a.quota_known
                   fontSize: 11
                   color: a.quota_known ? (a.avail_pct > 50 ? accent : (a.avail_pct > 20 ? yellow : red)) : muted
@@ -366,8 +534,11 @@ print(json.dumps(out))
               }
               Row {
                 fill: width
-                Text { text: a.model ?? "not tracked"; style: small; color: muted; weight: 1; maxLines: 1 }
-                Text { text: a.quota_known ? "${a.left}/${a.cap}" : (a.usage_available ? "${a.used}/mo" : ""); style: small; color: muted; maxLines: 1 }
+                Text { text: a.model ?? S.not_tracked; style: small; color: muted; weight: 1; maxLines: 1 }
+                Text { text: a.quota_known ? "${a.left}/${a.cap}" : (a.usage_available ? "${a.used}/${S.month}" : ""); style: small; color: muted; maxLines: 1 }
+              }
+              if a.reset_in != null {
+                Text { text: "${S.reset}: ${a.reset_in}"; fontSize: 10; color: muted; maxLines: 1 }
               }
             }
           }
@@ -377,7 +548,7 @@ print(json.dumps(out))
   }
 
   screen {
-    title: "coding agents"
+    title: S.screen_title
 
     Column {
       scroll: true
@@ -399,13 +570,13 @@ print(json.dumps(out))
           Row {
             align: center
             gap: 8
-            Text { text: "Agent Quota & Status"; style: title; color: foreground; weight: 1 }
+            Text { text: S.header; style: title; color: foreground; weight: 1 }
             if activeCount > 0 {
-              Text { text: "● ${activeCount} active"; color: green; bold: true }
+              Text { text: "● ${activeCount} ${S.active_dot}"; color: green; bold: true }
             }
           }
           Text {
-            text: ag.default != null ? "Default prompt agent: ${ag.default.name} (${ag.default.bin})" : "Manage agent quotas and run commands"
+            text: ag.default != null ? "${S.default_agent}: ${ag.default.name} (${ag.default.bin})" : S.manage_hint
             style: body
             color: muted
           }
@@ -451,18 +622,18 @@ print(json.dumps(out))
                   gap: 6
                   Text { text: a.displayName; style: title; color: foreground }
                   if a.running {
-                    Text { text: "RUNNING"; fontSize: 9; bold: true; color: green }
+                    Text { text: S.running; fontSize: 9; bold: true; color: green }
                   }
                 }
                 Row {
                   gap: 4
-                  Text { text: "Model:"; style: small; color: muted }
-                  Text { text: a.model ?? "not tracked"; style: small; color: muted }
+                  Text { text: S.model; style: small; color: muted }
+                  Text { text: a.model ?? S.not_tracked; style: small; color: muted }
                 }
               }
 
               Button {
-                text: "Open"
+                text: S.open
                 color: accent
                 onTap: open(a.key)
               }
@@ -474,8 +645,8 @@ print(json.dumps(out))
               if a.quota_known {
                 Row {
                   fill: width
-                  Text { text: "Available Quota"; style: small; color: muted; weight: 1 }
-                  Text { text: "${a.avail_pct}% available"; bold: true; color: a.avail_pct > 50 ? accent : (a.avail_pct > 20 ? yellow : red) }
+                  Text { text: S.quota_available; style: small; color: muted; weight: 1 }
+                  Text { text: "${a.avail_pct}% ${S.available_pct}"; bold: true; color: a.avail_pct > 50 ? accent : (a.avail_pct > 20 ? yellow : red) }
                 }
                 Progress {
                   value: a.avail_pct
@@ -490,16 +661,66 @@ print(json.dumps(out))
                   Text { text: a.quota_desc; style: small; color: muted; weight: 1 }
                   Text { text: "${a.left} / ${a.cap} ${a.unit}"; style: small; color: foreground }
                 }
+                if a.reset_in != null {
+                  Row {
+                    fill: width
+                    Text { text: "${S.reset}"; fontSize: 10; color: muted; weight: 1 }
+                    Text { text: a.reset_in; fontSize: 10; color: foreground }
+                  }
+                }
               } else if a.usage_available {
                 Row {
                   fill: width
-                  Text { text: "Tracked locally"; style: small; color: muted; weight: 1 }
-                  Text { text: "${a.used} requests this month"; style: small; color: foreground }
+                  Text { text: S.tracked_local; style: small; color: muted; weight: 1 }
+                  Text { text: "${a.used} ${S.req_month}"; style: small; color: foreground }
                 }
                 Text { text: a.quota_desc; style: small; color: muted }
+                if a.reset_in != null {
+                  Text { text: "${S.reset}: ${a.reset_in}"; fontSize: 10; color: muted }
+                }
               } else {
                 Text { text: a.quota_desc; style: small; color: muted }
+                if a.reset_in != null {
+                  Text { text: "${S.reset}: ${a.reset_in}"; fontSize: 10; color: muted }
+                }
               }
+            }
+          }
+        }
+      }
+
+      // Language setting
+      Box {
+        fill: width
+        padding: 14
+        radius: cornerRad
+        background: alpha(surface, 0.7)
+        border: 1
+        borderColor: alpha(border, 0.5)
+
+        Column {
+          gap: 8
+          Text { text: S.lang_setting; style: body; color: foreground; bold: true }
+          Row {
+            gap: 8
+            fill: width
+            Button {
+              text: S.lang_system
+              color: langMode == "system" ? accent : muted
+              weight: 1
+              onTap: langMode = "system"
+            }
+            Button {
+              text: "EN"
+              color: langMode == "en" ? accent : muted
+              weight: 1
+              onTap: langMode = "en"
+            }
+            Button {
+              text: "RU"
+              color: langMode == "ru" ? accent : muted
+              weight: 1
+              onTap: langMode = "ru"
             }
           }
         }
@@ -507,7 +728,7 @@ print(json.dumps(out))
 
       // Settings footer button
       Button {
-        text: "Manage Coding Agents in Launcher"
+        text: S.manage_btn
         color: muted
         fill: width
         onTap: launcher("agents")
